@@ -63,6 +63,7 @@ docker exec "$container" pg_restore \
   --exit-on-error \
   --no-owner \
   --no-acl \
+  -U postgres \
   --dbname=restore_drill \
   /tmp/restore-drill.dump
 database_name="$(docker exec "$container" psql -X -A -t -v ON_ERROR_STOP=1 -U postgres -d restore_drill -c 'SELECT current_database()')"

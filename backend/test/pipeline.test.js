@@ -21,6 +21,7 @@ test("workflow YAML parses and gates deployment on successful release jobs", asy
   const sshWorkflow = parseYaml(await readFile(path.join(ROOT, ".github/workflows/ssh-connection-test.yml"), "utf8"));
   const compose = parseYaml(await readFile(path.join(ROOT, "examples/docker-compose.prod.yml"), "utf8"));
   const packageJson = JSON.parse(await readFile(path.join(ROOT, "package.json"), "utf8"));
+  const backupVerifier = await readFile(path.join(ROOT, "deploy/production/verify-postgres-backup"), "utf8");
   const safetyJob = workflow.jobs["deployment-safety"];
   const requiredSafetyJobs = [
     "pipeline-tests",
@@ -58,6 +59,10 @@ test("workflow YAML parses and gates deployment on successful release jobs", asy
   assert.match(safetyJob.steps[2].run, /pg_restore[\s\S]*-U postgres/);
   assert.match(safetyJob.steps[2].run, /trap cleanup EXIT/);
   assert.match(safetyJob.steps[2].run, /docker rm --force "\$container"/);
+  assert.match(
+    backupVerifier,
+    /docker exec "\$container" pg_restore \\\n  --exit-on-error \\\n  --no-owner \\\n  --no-acl \\\n  -U postgres \\\n  --dbname=restore_drill/,
+  );
   const composeStep = workflow.jobs["pipeline-tests"].steps.find(
     (step) => step.name === "Validate example Compose configuration",
   );
