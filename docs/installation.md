@@ -26,10 +26,11 @@ these steps blindly on an existing production host.
 3. Create the `production` Environment; require deployment reviewers, prevent
    self-review, and restrict allowed branches.
 4. Add the five `PRODUCTION_SSH_*` Environment secrets from the root README.
-5. Add Environment variable `PRODUCTION_ENVIRONMENT_READY=true` only after
-   confirming the protection settings.
+5. Verify the workflow's Environment API check passes with the required
+   reviewer rule, self-review prevention, and protected-branch policy. Also
+   protect `main` with the required reviews and status checks.
 6. Verify the workflow's `GITHUB_TOKEN` permissions are limited to read-only
-   source access except the GHCR publishing jobs.
+   source and Environment metadata except GHCR publishing jobs.
 7. Ensure GHCR package permissions permit the workflow to publish and the
    VPS to pull exact immutable digests.
 8. Set repository variable `APPLICATION_RELEASE_ENABLED=true` only after
@@ -63,8 +64,8 @@ Both paths are configurable absolute paths, but their existing parents must
 have root-owned, canonical ancestor chains with no group/world-writable
 directories. Confirm the configured backup volume is private and has
 sufficient free space. The deploy script creates missing state/log/backup
-leaves as mode `0700`. `/etc/application-deploy.conf` and
-`/run/lock/application-deploy.lock` remain fixed Linux OS integration paths;
+leaves as mode `0700` and stores its lock under the private state directory.
+`/etc/application-deploy.conf` remains a fixed Linux OS integration path;
 there is no `/var/www` dependency.
 
 Create a dedicated account with a usable restricted shell, then set its

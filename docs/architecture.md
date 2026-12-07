@@ -5,8 +5,11 @@
 The workflow runs template tests on pull requests and pushes, plus an Ubuntu
 deployment-safety job that checks executable modes and restores a generated
 backup into disposable PostgreSQL containers with networking disabled. Every
-build, publish, and deploy stage depends on these checks. The repository
-variable `APPLICATION_RELEASE_ENABLED` defaults to unset; until it is set to
+build, publish, and deploy stage depends on these checks. Before any SSH
+secrets are exposed, the workflow verifies the production Environment has
+required reviewers, prevents self-review, and restricts deployment to
+protected branches. The repository variable `APPLICATION_RELEASE_ENABLED`
+defaults to unset; until it is set to
 `true`, the workflow validates the template without building, publishing, or
 deploying application images. Once enabled, pull requests and manually
 dispatched runs may build images but cannot publish or deploy.
@@ -38,11 +41,12 @@ mutable tags, and checks the OCI revision label.
 State files and logs live below the configurable `STATE_DIR`, defaulting to
 `/var/lib/application-deploy`, intended to be root-owned and mode `0700`.
 `DEPLOY_DIR` defaults to `/opt/application`; there is no `/var/www` requirement.
-The config location `/etc/application-deploy.conf` and lock file
-`/run/lock/application-deploy.lock` are fixed Linux operating-system paths.
-Backup and state paths are configurable absolute paths whose existing parent
-directory chains are checked for canonical paths, root ownership, and
-non-writable permissions before use.
+The config location `/etc/application-deploy.conf` is fixed for this Linux
+adapter. The deployment lock is created under the root-owned, mode-0700
+`STATE_DIR`, avoiding a shared system lock directory. Backup and state paths
+are configurable absolute paths whose existing parent directory chains are
+checked for canonical paths, root ownership, and non-writable permissions
+before use.
 Deployment and backups must be monitored and replicated off-host by the
 operator.
 

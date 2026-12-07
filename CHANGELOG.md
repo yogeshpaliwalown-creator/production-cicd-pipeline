@@ -19,6 +19,13 @@
   `APPLICATION_RELEASE_ENABLED` repository variable.
 - Reduced the GHCR tag-preflight job to package read permission; package write
   access is limited to image-publishing jobs.
+- Added a fail-closed check of production Environment reviewers,
+  self-review prevention, and protected-branch restrictions before exposing
+  SSH secrets.
+- Moved the deployment lock into the private state directory and added
+  symlink rejection.
+- Aligned the restricted SSH connectivity check with the wrapper's rejection
+  message and require exactly four deployment arguments.
 - Bounded deployment run numbers to prevent Bash arithmetic overflow in stale
   release ordering.
 - Corrected the personal MIT copyright attribution and aligned package metadata

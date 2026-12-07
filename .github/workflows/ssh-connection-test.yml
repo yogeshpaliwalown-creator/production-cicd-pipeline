@@ -11,8 +11,25 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production
-    permissions: {}
+    permissions:
+      actions: read
+      contents: read
     steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: Verify production Environment protection rules
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -Eeuo pipefail
+          curl --fail --silent --show-error \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/environments/production" |
+            node backend/scripts/verifyProductionEnvironment.js
       - name: Validate key and known-host entry without displaying credentials
         shell: bash
         env:
@@ -46,7 +63,7 @@ jobs:
             "$SSH_USER@$SSH_HOST" "connection-test" > "$log_file" 2>&1
           ssh_status=$?
           set -e
-          if [[ "$ssh_status" -eq 64 ]] && grep -Fq 'Rejected SSH command; only a release SHA and immutable image digests are accepted.' "$log_file"; then
+          if [[ "$ssh_status" -eq 64 ]] && grep -Fq 'Rejected SSH command; only a CI-generated SHA and two immutable image digests are accepted.' "$log_file"; then
             echo "SSH authentication succeeded; the restricted wrapper rejected the non-deployment test command."
             exit 0
           fi

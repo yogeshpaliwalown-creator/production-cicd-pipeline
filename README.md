@@ -141,11 +141,13 @@ filters and every `refs/heads/main` condition if your protected release branch
 differs. Protect that branch with required reviews and status checks.
 
 Create a GitHub Environment named `production`. Require designated reviewers,
-enable prevention of self-review, restrict allowed deployment branches to
-your protected release branch, and store the SSH values below on that
-Environment (not as broad repository secrets). The workflow's
-`PRODUCTION_ENVIRONMENT_READY=true` variable is only an acknowledgement; it
-does not replace GitHub's review gate.
+enable prevention of self-review, restrict deployment to protected branches,
+and store the SSH values below on that Environment (not as broad repository
+secrets). Before any SSH secret is exposed to a workflow step, the workflow
+checks GitHub's Environment API and fails closed unless a required-reviewer
+rule, self-review prevention, and protected-branch deployment policy are
+present. Also protect `main` with branch rules; the API check does not replace
+branch protection.
 
 The repository variable `APPLICATION_RELEASE_ENABLED` defaults to unset, so
 the template runs validation without building or publishing application
@@ -164,7 +166,6 @@ completing the host and Environment setup below.
 | `PRODUCTION_SSH_PRIVATE_KEY` | Secret | Yes | Dedicated unencrypted private key for noninteractive SSH. Never use a personal key. | `PRIVATE_KEY_CONTENTS_FROM_YOUR_KEY_GENERATOR` | `production` Environment secret |
 | `PRODUCTION_SSH_KNOWN_HOSTS` | Secret | Yes | Host key line obtained and verified through a trusted channel. For non-default ports use `[host]:port`. | `<HOSTNAME> <KEY_TYPE> <BASE64_HOST_KEY_FROM_VERIFIED_SOURCE>` | `production` Environment secret |
 | `GITHUB_TOKEN` | Secret (automatic) | Yes | Workflow-scoped token used to publish and inspect this repository's GHCR packages. No manually created token is needed. | `${{ secrets.GITHUB_TOKEN }}` | Provided automatically by GitHub Actions; grant `packages: write` only to publish jobs |
-| `PRODUCTION_ENVIRONMENT_READY` | Variable | Yes | Fail-closed acknowledgement that Environment reviewers and branch restrictions have been configured. Must equal `true`. | `true` | `production` Environment variable |
 
 The private-key and known-host examples above are format descriptions only;
 never paste these example values as working credentials. Obtain a real host
@@ -407,13 +408,13 @@ environment values into issues or CI logs.
   root-owned, and not group/world writable. Every ancestor directory is
   checked for root ownership, canonical paths, and no group/world write access
   before Compose is used. There is no `/var/www` dependency.
-- `/etc/application-deploy.conf` and `/run/lock/application-deploy.lock` are
-  fixed operating-system integration paths. The deploy script also uses
-  `/usr/local/sbin` only in the documented installation commands. `STATE_DIR`
-  and `BACKUP_DIR` are configurable absolute paths; their existing parent
-  directory chains must be canonical, root-owned, and not group/world
-  writable. The configured state, log, and backup directories are
-  created/restricted to mode `0700`.
+- `/etc/application-deploy.conf` is a fixed operating-system integration
+  path. The deploy script also uses `/usr/local/sbin` only in the documented
+  installation commands. `STATE_DIR` and `BACKUP_DIR` are configurable
+  absolute paths; their existing parent directory chains must be canonical,
+  root-owned, and not group/world writable. The configured state, log, and
+  backup directories are created/restricted to mode `0700`; the deployment
+  lock is stored inside the private state directory.
 - `COMPOSE_PROJECT` changes Compose's project name only. The Compose topology,
   service names, environment-file locations, database volume target, and
   Prisma schema/commands remain the documented application adapter contract;
@@ -432,7 +433,8 @@ environment values into issues or CI logs.
 ## Package map
 
 - `.github/workflows/`: CI/release and restricted SSH connectivity workflows.
-- `backend/scripts/`: GHCR verification and optional Prisma migration policy.
+- `backend/scripts/`: GHCR and production Environment verification plus the
+  optional Prisma migration policy.
 - `backend/test/`: isolated tests for pipeline safety behavior.
 - `deploy/production/`: VPS deployment, forced SSH wrapper, backup restore drill.
 - `examples/`: Compose and placeholder-only environment/configuration examples.

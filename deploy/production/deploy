@@ -10,7 +10,7 @@ release_sha="${1:-}"
 backend_digest="${2:-}"
 frontend_digest="${3:-}"
 run_number="${4:-}"
-if [[ ! "$release_sha" =~ ^[0-9a-f]{40}$ || ! "$backend_digest" =~ ^sha256:[0-9a-f]{64}$ || ! "$frontend_digest" =~ ^sha256:[0-9a-f]{64}$ || ! "$run_number" =~ ^[1-9][0-9]{0,17}$ ]]; then
+if [[ "$#" -ne 4 || ! "$release_sha" =~ ^[0-9a-f]{40}$ || ! "$backend_digest" =~ ^sha256:[0-9a-f]{64}$ || ! "$frontend_digest" =~ ^sha256:[0-9a-f]{64}$ || ! "$run_number" =~ ^[1-9][0-9]{0,17}$ ]]; then
   echo "Usage: application-deploy <40-character commit SHA> <backend sha256 digest> <frontend sha256 digest> <GitHub Actions run number>" >&2
   exit 64
 fi
@@ -149,6 +149,23 @@ require_root_file() {
   esac
 }
 
+acquire_deployment_lock() {
+  local lock_file="$STATE_DIR/deploy.lock"
+
+  if [[ -L "$lock_file" ]]; then
+    echo "Deployment lock file must not be a symlink: $lock_file" >&2
+    return 1
+  fi
+  if [[ -e "$lock_file" ]]; then
+    require_root_file "$lock_file" private || return 1
+  fi
+  exec 9>>"$lock_file"
+  if ! flock -n 9; then
+    echo "Another production deployment holds the lock." >&2
+    return 1
+  fi
+}
+
 if (( EUID != 0 )); then
   echo "Production deployment must run as root through the restricted sudo command." >&2
   exit 1
@@ -284,11 +301,7 @@ on_exit() {
 }
 trap on_exit EXIT
 
-exec 9>/run/lock/application-deploy.lock
-if ! flock -n 9; then
-  echo "Another production deployment holds the lock." >&2
-  exit 1
-fi
+acquire_deployment_lock || exit 1
 
 compose() {
   GHCR_IMAGE_PREFIX="$GHCR_IMAGE_PREFIX" \
