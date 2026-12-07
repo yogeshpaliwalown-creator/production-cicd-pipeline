@@ -101,7 +101,7 @@ jobs:
           docker exec "$container" createdb -U postgres ci_restore
           docker cp "$backup_file" "$container:/tmp/ci-backup.dump"
           docker exec "$container" pg_restore --exit-on-error --no-owner --no-acl \
-            --dbname=ci_restore /tmp/ci-backup.dump
+            -U postgres --dbname=ci_restore /tmp/ci-backup.dump
           restored_value="$(docker exec "$container" psql -X -A -t -v ON_ERROR_STOP=1 \
             -U postgres -d ci_restore -c 'SELECT value FROM restore_check')"
           [[ "$restored_value" == "ci-only-data" ]]

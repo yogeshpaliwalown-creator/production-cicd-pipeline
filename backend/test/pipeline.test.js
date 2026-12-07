@@ -55,6 +55,9 @@ test("workflow YAML parses and gates deployment on successful release jobs", asy
   assert.match(safetyJob.steps[2].run, /--network none/);
   assert.match(safetyJob.steps[2].run, /verify-postgres-backup/);
   assert.match(safetyJob.steps[2].run, /SELECT value FROM restore_check/);
+  assert.match(safetyJob.steps[2].run, /pg_restore[\s\S]*-U postgres/);
+  assert.match(safetyJob.steps[2].run, /trap cleanup EXIT/);
+  assert.match(safetyJob.steps[2].run, /docker rm --force "\$container"/);
   const composeStep = workflow.jobs["pipeline-tests"].steps.find(
     (step) => step.name === "Validate example Compose configuration",
   );
@@ -101,11 +104,11 @@ test("deployment path guards reject symlinked files and directories", {
   assert.notEqual(definitionEnd, -1, "Could not locate deployment path-guard definitions");
   const definitions = script.slice(0, definitionEnd);
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "deploy-path-guard-"));
-  const directoryLink = path.join(os.tmpdir(), `deploy-path-link-${process.pid}-${Date.now()}`);
-  const fileLink = path.join(os.tmpdir(), `deploy-file-link-${process.pid}-${Date.now()}`);
   try {
     const targetDirectory = path.join(tempDir, "target");
     const targetFile = path.join(tempDir, "target.txt");
+    const directoryLink = path.join(tempDir, "directory-link");
+    const fileLink = path.join(tempDir, "file-link");
     await mkdir(targetDirectory);
     await writeFile(targetFile, "test-only");
     await symlink(targetDirectory, directoryLink, "dir");
@@ -113,20 +116,28 @@ test("deployment path guards reject symlinked files and directories", {
 
     const runGuard = (guard, candidate) => spawnSync(
       "bash",
-      ["-c", `${definitions}\n${guard} "$1" safe`, "path-guard-test", candidate],
-      { encoding: "utf8" },
+      [
+        "-c",
+        `${definitions}\n${guard} "$PATH_GUARD_CANDIDATE" safe`,
+        "path-guard-test",
+        "a".repeat(40),
+        `sha256:${"0".repeat(64)}`,
+        `sha256:${"1".repeat(64)}`,
+        "1",
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, PATH_GUARD_CANDIDATE: candidate },
+      },
     );
     const directoryResult = runGuard("require_root_directory", directoryLink);
-    assert.notEqual(directoryResult.status, 0);
-    assert.match(directoryResult.stderr, /symlink/i);
+    assert.equal(directoryResult.status, 1);
+    assert.match(directoryResult.stderr, /Required directory is missing or is a symlink/);
 
     const fileResult = runGuard("require_root_file", fileLink);
-    assert.notEqual(fileResult.status, 0);
-    assert.match(fileResult.stderr, /symlink/i);
-
+    assert.equal(fileResult.status, 1);
+    assert.match(fileResult.stderr, /Required file is missing or is a symlink/);
   } finally {
-    await rm(directoryLink, { force: true });
-    await rm(fileLink, { force: true });
     await rm(tempDir, { recursive: true, force: true });
   }
 });
