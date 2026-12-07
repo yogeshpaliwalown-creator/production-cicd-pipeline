@@ -1,0 +1,705 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+readonly CONFIG_FILE="/etc/application-deploy.conf"
+STATE_DIR="/var/lib/application-deploy"
+DEPLOY_DIR="/opt/application"
+
+release_sha="${1:-}"
+backend_digest="${2:-}"
+frontend_digest="${3:-}"
+run_number="${4:-}"
+if [[ ! "$release_sha" =~ ^[0-9a-f]{40}$ || ! "$backend_digest" =~ ^sha256:[0-9a-f]{64}$ || ! "$frontend_digest" =~ ^sha256:[0-9a-f]{64}$ || ! "$run_number" =~ ^[1-9][0-9]{0,17}$ ]]; then
+  echo "Usage: application-deploy <40-character commit SHA> <backend sha256 digest> <frontend sha256 digest> <GitHub Actions run number>" >&2
+  exit 64
+fi
+
+require_root_directory() {
+  local directory="$1"
+  local policy="$2"
+  local resolved
+  local metadata
+  local owner
+  local group
+  local permissions
+  local group_permissions
+  local other_permissions
+
+  if [[ -L "$directory" || ! -d "$directory" ]]; then
+    echo "Required directory is missing or is a symlink: $directory" >&2
+    return 1
+  fi
+  resolved="$(realpath -e -- "$directory")" || {
+    echo "Could not resolve required directory: $directory" >&2
+    return 1
+  }
+  if [[ "$resolved" != "$directory" ]]; then
+    echo "Required directory must not traverse symlinks: $directory" >&2
+    return 1
+  fi
+  metadata="$(stat -c '%u %g %a' -- "$directory")" || {
+    echo "Could not inspect required directory: $directory" >&2
+    return 1
+  }
+  read -r owner group permissions <<< "$metadata"
+  if [[ "$owner" != 0 || "$group" != 0 || ! "$permissions" =~ ^[0-7]{3}$ ]]; then
+    echo "Required directory must be owned by root:root: $directory" >&2
+    return 1
+  fi
+  if [[ "$policy" == "private" ]]; then
+    if [[ "$permissions" != "700" ]]; then
+      echo "Required private directory must have mode 0700: $directory" >&2
+      return 1
+    fi
+  else
+    group_permissions="${permissions:1:1}"
+    other_permissions="${permissions:2:1}"
+    case "$group_permissions" in
+      2|3|6|7)
+        echo "Required directory must not be group-writable: $directory" >&2
+        return 1
+        ;;
+    esac
+    case "$other_permissions" in
+      2|3|6|7)
+        echo "Required directory must not be world-writable: $directory" >&2
+        return 1
+        ;;
+    esac
+  fi
+}
+
+require_root_owned_directory_chain() {
+  local path="$1"
+  local remaining
+  local current="/"
+  local component
+
+  if [[ "$path" != /* ]]; then
+    echo "Directory path must be absolute: $path" >&2
+    return 1
+  fi
+  require_root_directory "$current" safe || return 1
+  remaining="${path#/}"
+  while [[ -n "$remaining" ]]; do
+    component="${remaining%%/*}"
+    if [[ "$remaining" == */* ]]; then
+      remaining="${remaining#*/}"
+    else
+      remaining=""
+    fi
+    [[ -n "$component" ]] || continue
+    current="${current%/}/$component"
+    require_root_directory "$current" safe || return 1
+  done
+}
+
+require_root_file() {
+  local file="$1"
+  local policy="$2"
+  local resolved
+  local metadata
+  local owner
+  local group
+  local permissions
+
+  if [[ -L "$file" || ! -f "$file" ]]; then
+    echo "Required file is missing or is a symlink: $file" >&2
+    return 1
+  fi
+  resolved="$(realpath -e -- "$file")" || {
+    echo "Could not resolve required file: $file" >&2
+    return 1
+  }
+  if [[ "$resolved" != "$file" ]]; then
+    echo "Required file must not traverse symlinks: $file" >&2
+    return 1
+  fi
+  metadata="$(stat -c '%u %g %a' -- "$file")" || {
+    echo "Could not inspect required file: $file" >&2
+    return 1
+  }
+  read -r owner group permissions <<< "$metadata"
+  if [[ "$owner" != 0 || "$group" != 0 || ! "$permissions" =~ ^[0-7]{3}$ ]]; then
+    echo "Required file must be owned by root:root: $file" >&2
+    return 1
+  fi
+  case "$policy:$permissions" in
+    config:600|config:640|private:600|private:640)
+      ;;
+    safe:*)
+      case "${permissions:1:1}" in
+        2|3|6|7)
+          echo "Required file must not be group-writable: $file" >&2
+          return 1
+          ;;
+      esac
+      case "${permissions:2:1}" in
+        2|3|6|7)
+          echo "Required file must not be world-writable: $file" >&2
+          return 1
+          ;;
+      esac
+      ;;
+    *)
+      echo "Required file has an unsafe permission mode: $file" >&2
+      return 1
+      ;;
+  esac
+}
+
+if (( EUID != 0 )); then
+  echo "Production deployment must run as root through the restricted sudo command." >&2
+  exit 1
+fi
+require_root_directory /etc safe
+require_root_file "$CONFIG_FILE" config
+
+# This file is root-owned and contains only non-secret deployment settings.
+source "$CONFIG_FILE"
+: "${DEPLOY_DIR:=/opt/application}"
+readonly DEPLOY_DIR
+readonly COMPOSE_FILE="$DEPLOY_DIR/docker-compose.prod.yml"
+: "${STATE_DIR:=/var/lib/application-deploy}"
+readonly STATE_DIR
+readonly LOG_DIR="$STATE_DIR/logs"
+: "${GHCR_IMAGE_PREFIX:?GHCR_IMAGE_PREFIX is required}"
+: "${BACKUP_DIR:?BACKUP_DIR is required}"
+: "${FRONTEND_URL:?FRONTEND_URL is required}"
+: "${BACKEND_HEALTH_URL:?BACKEND_HEALTH_URL is required}"
+: "${COMPOSE_PROJECT:=application}"
+: "${BACKUP_RETENTION_DAYS:=30}"
+: "${FRONTEND_BIND_ADDRESS:=127.0.0.1}"
+: "${FRONTEND_PORT:=8080}"
+: "${FRONTEND_TARGET_PORT:=8080}"
+
+if [[ ! "$GHCR_IMAGE_PREFIX" =~ ^ghcr\.io/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$ ]]; then
+  echo "GHCR_IMAGE_PREFIX must be a lower-case ghcr.io/owner/repository prefix." >&2
+  exit 1
+fi
+if [[ ! "$COMPOSE_PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+  echo "COMPOSE_PROJECT must start with a lowercase letter or digit and contain only lowercase letters, digits, underscores, and hyphens." >&2
+  exit 1
+fi
+if [[ ! "$BACKUP_RETENTION_DAYS" =~ ^[0-9]{2,3}$ ]] || (( BACKUP_RETENTION_DAYS < 30 || BACKUP_RETENTION_DAYS > 365 )); then
+  echo "BACKUP_RETENTION_DAYS must be between 30 and 365." >&2
+  exit 1
+fi
+if [[ "$FRONTEND_BIND_ADDRESS" != "127.0.0.1" ]]; then
+  echo "FRONTEND_BIND_ADDRESS must be the IPv4 loopback address." >&2
+  exit 1
+fi
+for port_name in FRONTEND_PORT FRONTEND_TARGET_PORT; do
+  port_value="${!port_name}"
+  if [[ ! "$port_value" =~ ^[0-9]{1,5}$ ]] || (( port_value < 1 || port_value > 65535 )); then
+    echo "$port_name must be an integer from 1 to 65535." >&2
+    exit 1
+  fi
+done
+if [[ "$BACKUP_DIR" != /* ]]; then
+  echo "BACKUP_DIR must be an absolute path." >&2
+  exit 1
+fi
+if [[ "$STATE_DIR" != /* ]]; then
+  echo "STATE_DIR must be an absolute path." >&2
+  exit 1
+fi
+require_root_owned_directory_chain "$DEPLOY_DIR"
+require_root_directory "$DEPLOY_DIR" safe
+require_root_directory "$DEPLOY_DIR/backend" safe
+require_root_file "$COMPOSE_FILE" safe
+require_root_file "$DEPLOY_DIR/.env" private
+require_root_file "$DEPLOY_DIR/backend/.env" private
+require_root_owned_directory_chain "$(dirname "$STATE_DIR")"
+require_root_owned_directory_chain "$(dirname "$BACKUP_DIR")"
+
+for directory in "$STATE_DIR" "$LOG_DIR" "$BACKUP_DIR"; do
+  if [[ -L "$directory" ]]; then
+    echo "Deployment state, log, and backup directories must not be symlinks: $directory" >&2
+    exit 1
+  fi
+  if [[ ! -e "$directory" ]]; then
+    install -d -o root -g root -m 0700 "$directory"
+  fi
+  require_root_directory "$directory" private
+done
+
+log_file="$LOG_DIR/deploy-$(date -u +%Y%m%dT%H%M%SZ)-$release_sha.log"
+exec > >(tee -a "$log_file") 2>&1
+stage="initialize"
+override_file=""
+status_file=""
+rollback_backend_image=""
+rollback_frontend_image=""
+rollback_backend_revision=""
+rollback_frontend_revision=""
+database_container_before=""
+apps_update_started=0
+
+cleanup() {
+  [[ -z "$override_file" ]] || rm -f -- "$override_file"
+  [[ -z "$status_file" ]] || rm -f -- "$status_file"
+}
+attempt_application_rollback() {
+  local failed_stage="$1"
+  if (( apps_update_started == 0 )); then
+    echo "APPLICATION_ROLLBACK=not-needed; application containers were not changed."
+    return 0
+  fi
+  if [[ -z "$rollback_backend_image" || -z "$rollback_frontend_image" ]]; then
+    echo "APPLICATION_ROLLBACK=unavailable; previous image references were not recorded."
+    return 0
+  fi
+  if ! docker image inspect "$rollback_backend_image" "$rollback_frontend_image" >/dev/null 2>&1; then
+    echo "APPLICATION_ROLLBACK=unavailable; a previous application image is no longer present locally."
+    return 0
+  fi
+
+  echo "Attempting app-only rollback after stage '$failed_stage'."
+  if write_override "$rollback_backend_image" "$rollback_frontend_image" &&
+    compose config --quiet &&
+    compose up --detach --no-deps --no-build --force-recreate backend &&
+    wait_healthy backend &&
+    compose up --detach --no-deps --no-build --force-recreate frontend &&
+    wait_healthy frontend &&
+    curl --fail --silent --show-error --max-time 10 "$FRONTEND_URL" -o /dev/null &&
+    curl --fail --silent --show-error --max-time 10 "$BACKEND_HEALTH_URL" -o /dev/null; then
+    echo "APPLICATION_ROLLBACK=success; the database was not changed or restored."
+  else
+    echo "APPLICATION_ROLLBACK=failed; inspect this deployment log and recover the application manually."
+  fi
+}
+on_exit() {
+  local result=$?
+  if (( result != 0 )); then
+    local failed_stage="$stage"
+    echo "FAILED_STAGE=$failed_stage EXIT_CODE=$result"
+    attempt_application_rollback "$failed_stage"
+    echo "DEPLOYMENT_LOG=$log_file"
+  else
+    echo "DEPLOYMENT_LOG=$log_file"
+  fi
+  cleanup
+}
+trap on_exit EXIT
+
+exec 9>/run/lock/application-deploy.lock
+if ! flock -n 9; then
+  echo "Another production deployment holds the lock." >&2
+  exit 1
+fi
+
+compose() {
+  GHCR_IMAGE_PREFIX="$GHCR_IMAGE_PREFIX" \
+    RELEASE_SHA="$release_sha" \
+    RELEASE_BACKEND_DIGEST="$backend_digest" \
+    RELEASE_FRONTEND_DIGEST="$frontend_digest" \
+    FRONTEND_BIND_ADDRESS="${FRONTEND_BIND_ADDRESS:-127.0.0.1}" \
+    FRONTEND_PORT="${FRONTEND_PORT:-8080}" \
+    FRONTEND_TARGET_PORT="${FRONTEND_TARGET_PORT:-8080}" \
+    docker compose \
+    --project-directory "$DEPLOY_DIR" \
+    --project-name "$COMPOSE_PROJECT" \
+    --file "$COMPOSE_FILE" \
+    --file "$override_file" \
+    "$@"
+}
+
+wait_healthy() {
+  local service="$1"
+  local container_id=""
+  local health=""
+  local attempt
+  container_id="$(compose ps --quiet "$service")"
+  [[ -n "$container_id" ]] || { echo "$service has no running container." >&2; return 1; }
+  for attempt in $(seq 1 60); do
+    health="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$container_id")"
+    [[ "$health" == "healthy" ]] && return 0
+    [[ "$health" != "unhealthy" && "$health" != "no-healthcheck" ]] || {
+      echo "$service health status is $health." >&2
+      return 1
+    }
+    sleep 2
+  done
+  echo "$service did not become healthy within 120 seconds." >&2
+  return 1
+}
+
+verify_running_image() {
+  local service="$1"
+  local expected_image="$2"
+  local expected_revision="$3"
+  local container_id
+  local running_image_id
+  local expected_image_id
+  local revision
+  local repo_digest
+
+  container_id="$(compose ps --quiet "$service")"
+  [[ -n "$container_id" ]] || { echo "$service has no running container." >&2; return 1; }
+  running_image_id="$(docker inspect --format '{{.Image}}' "$container_id")"
+  expected_image_id="$(docker image inspect --format '{{.Id}}' "$expected_image")"
+  if [[ "$running_image_id" != "$expected_image_id" ]]; then
+    echo "$service is not running the expected immutable image." >&2
+    return 1
+  fi
+  revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$expected_image_id")"
+  if [[ "$revision" != "$expected_revision" ]]; then
+    echo "$service image revision does not match the requested release SHA." >&2
+    return 1
+  fi
+  repo_digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$expected_image_id" | grep -Fx "$expected_image" || true)"
+  if [[ "$repo_digest" != "$expected_image" ]]; then
+    echo "$service image digest does not match the requested immutable reference." >&2
+    return 1
+  fi
+}
+
+write_override() {
+  local backend_image="$1"
+  local frontend_image="$2"
+  if [[ -n "$override_file" ]]; then
+    rm -f -- "$override_file"
+  fi
+  for image in "$backend_image" "$frontend_image"; do
+    if [[ ! "$image" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/:@-]*$ ]]; then
+      echo "Invalid container image reference in release configuration." >&2
+      return 1
+    fi
+  done
+  override_file="$(mktemp "$DEPLOY_DIR/.ci-release-compose.XXXXXX.yml")"
+  chmod 600 "$override_file"
+  cat > "$override_file" <<EOF
+services:
+  backend:
+    image: "$backend_image"
+  frontend:
+    image: "$frontend_image"
+EOF
+}
+
+run_migration_status() {
+  status_file="$(mktemp "$STATE_DIR/migrate-status.XXXXXX")"
+  migration_status_exit_code=0
+  if compose run --rm --no-deps backend ./node_modules/.bin/prisma migrate status --schema=/app/prisma/schema.prisma >"$status_file" 2>&1; then
+    cat "$status_file"
+  else
+    migration_status_exit_code=$?
+    cat "$status_file"
+    if [[ "$migration_status_exit_code" -ne 1 ]]; then
+      echo "Prisma migration status failed with exit code $migration_status_exit_code." >&2
+      return "$migration_status_exit_code"
+    fi
+  fi
+  return 0
+}
+
+migration_pending() {
+  local image="$GHCR_IMAGE_PREFIX-backend@$backend_digest"
+  local pending_output
+  if ! pending_output="$(cat "$status_file" | docker run --rm -i --pull=never --network none --env "PRISMA_MIGRATE_STATUS_EXIT_CODE=$migration_status_exit_code" --entrypoint node "$image" /app/scripts/validateProductionMigrationStatus.js)"; then
+    echo "Could not validate production pending migrations against the verified release image." >&2
+    return 1
+  fi
+  printf '%s\n' "$pending_output"
+}
+
+check_production_compose() {
+  compose config --format json |
+    RELEASE_BACKEND_DIGEST="$backend_digest" \
+    RELEASE_FRONTEND_DIGEST="$frontend_digest" \
+    FRONTEND_BIND_ADDRESS="${FRONTEND_BIND_ADDRESS:-127.0.0.1}" \
+    FRONTEND_PORT="${FRONTEND_PORT:-8080}" \
+    FRONTEND_TARGET_PORT="${FRONTEND_TARGET_PORT:-8080}" \
+    python3 -c '
+import json
+import os
+import sys
+
+config = json.load(sys.stdin)
+services = config.get("services", {})
+for name in ("db", "backend", "frontend"):
+    if name not in services:
+        raise SystemExit(f"Required production service is missing: {name}")
+db = services["db"]
+db_image = str(db.get("image", "")).split("@", 1)[0]
+if not (db_image == "postgres:16" or db_image.startswith("postgres:16-")) or db.get("build"):
+    raise SystemExit("Production db must remain the existing PostgreSQL 16 image; refusing deployment.")
+if not any(
+    str(volume.get("target", "")).startswith("/var/lib/postgresql/data")
+    for volume in db.get("volumes", [])
+):
+    raise SystemExit("Production db has no persistent PostgreSQL data volume; refusing deployment.")
+if services["backend"].get("ports"):
+    raise SystemExit("Production backend must not publish host ports; refusing deployment.")
+expected_digests = {
+    "backend": os.environ.get("RELEASE_BACKEND_DIGEST", ""),
+    "frontend": os.environ.get("RELEASE_FRONTEND_DIGEST", ""),
+}
+for name in ("backend", "frontend"):
+    image = str(services[name].get("image", ""))
+    if not image.startswith("ghcr.io/") or "@sha256:" not in image or not image.endswith("@" + expected_digests[name]):
+        raise SystemExit(f"Production {name} must use the exact immutable GHCR release image; refusing deployment.")
+ports = services["frontend"].get("ports", [])
+expected = [
+    port for port in ports
+    if str(port.get("host_ip", "")) == os.environ["FRONTEND_BIND_ADDRESS"]
+    and str(port.get("published", "")) == os.environ["FRONTEND_PORT"]
+    and int(port.get("target", 0)) == int(os.environ["FRONTEND_TARGET_PORT"])
+]
+if len(ports) != 1 or len(expected) != 1:
+    raise SystemExit("Frontend must expose only its configured loopback port; refusing deployment.")
+'
+}
+
+prune_expired_backups() {
+  python3 - "$BACKUP_DIR" "$BACKUP_RETENTION_DAYS" <<'PY'
+import datetime
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+
+backup_dir = sys.argv[1]
+retention_seconds = int(sys.argv[2]) * 24 * 60 * 60
+cutoff = datetime.datetime.now(datetime.timezone.utc).timestamp() - retention_seconds
+archive_pattern = re.compile(r"application-([0-9]{8}T[0-9]{15}Z)-([0-9a-f]{40})\.dump")
+
+for entry in os.scandir(backup_dir):
+    match = archive_pattern.fullmatch(entry.name)
+    if not match:
+        continue
+    archive_stat = entry.stat(follow_symlinks=False)
+    if not stat.S_ISREG(archive_stat.st_mode) or archive_stat.st_uid != 0 or archive_stat.st_gid != 0:
+        raise SystemExit("Refusing to prune a backup that is not a root-owned regular file: " + entry.path)
+    if archive_stat.st_mtime >= cutoff:
+        continue
+
+    metadata_path = entry.path[:-5] + ".json"
+    try:
+        metadata_stat = os.lstat(metadata_path)
+    except FileNotFoundError:
+        print("LEGACY_BACKUP_RETAINED_NO_METADATA=" + entry.path)
+        continue
+    if (
+        not stat.S_ISREG(metadata_stat.st_mode)
+        or metadata_stat.st_uid != 0
+        or metadata_stat.st_gid != 0
+        or stat.S_IMODE(metadata_stat.st_mode) != 0o600
+        or stat.S_IMODE(archive_stat.st_mode) != 0o600
+    ):
+        raise SystemExit("Refusing to prune a backup with unsafe archive or metadata permissions: " + entry.path)
+
+    with open(metadata_path, "r", encoding="utf-8") as metadata_file:
+        metadata = json.load(metadata_file)
+    timestamp, commit_sha = match.groups()
+    expected_metadata = {
+        "timestampUtc": timestamp,
+        "commitSha": commit_sha,
+        "backupPath": os.path.abspath(entry.path),
+        "sizeBytes": archive_stat.st_size,
+        "format": "postgresql-custom",
+        "integrityCheck": "pg_restore --list and SHA-256 verified",
+    }
+    if not isinstance(metadata, dict) or any(
+        metadata.get(key) != value for key, value in expected_metadata.items()
+    ):
+        raise SystemExit("Refusing to prune a backup with inconsistent metadata: " + entry.path)
+    expected_sha256 = metadata.get("sha256")
+    if not isinstance(expected_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha256):
+        raise SystemExit("Refusing to prune a backup with an invalid SHA-256 sidecar: " + entry.path)
+    digest = hashlib.sha256()
+    with open(entry.path, "rb") as archive:
+        for chunk in iter(lambda: archive.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != expected_sha256:
+        raise SystemExit("Refusing to prune a backup with a checksum mismatch: " + entry.path)
+
+    os.unlink(entry.path)
+    os.unlink(metadata_path)
+    print("EXPIRED_BACKUP_REMOVED=" + entry.path)
+PY
+}
+
+stage="checking deployment order"
+highest_run_file="$STATE_DIR/highest-run-number"
+if [[ -f "$highest_run_file" ]]; then
+  highest_run="$(cat "$highest_run_file")"
+  if [[ ! "$highest_run" =~ ^[1-9][0-9]{0,17}$ ]]; then
+    echo "Stored highest deployment run number is invalid." >&2
+    exit 1
+  fi
+  if (( run_number < highest_run )); then
+    echo "Refusing stale workflow run $run_number; run $highest_run has already been accepted." >&2
+    exit 1
+  fi
+  if (( run_number == highest_run )); then
+    accepted_sha="$(cat "$STATE_DIR/highest-run-sha" 2>/dev/null || true)"
+    if [[ "$accepted_sha" != "$release_sha" ]]; then
+      echo "Run number $run_number was already accepted for a different commit SHA." >&2
+      exit 1
+    fi
+  fi
+fi
+printf '%s\n' "$run_number" > "$highest_run_file.tmp"
+printf '%s\n' "$release_sha" > "$STATE_DIR/highest-run-sha.tmp"
+mv -f "$highest_run_file.tmp" "$highest_run_file"
+mv -f "$STATE_DIR/highest-run-sha.tmp" "$STATE_DIR/highest-run-sha"
+
+stage="validating production Compose configuration"
+write_override "$GHCR_IMAGE_PREFIX-backend@$backend_digest" "$GHCR_IMAGE_PREFIX-frontend@$frontend_digest"
+check_production_compose
+compose config --quiet
+
+stage="checking current application and database health"
+wait_healthy backend
+wait_healthy frontend
+database_container_before="$(compose ps --quiet db)"
+if [[ -z "$database_container_before" ]] || [[ "$(docker inspect --format '{{.State.Running}}' "$database_container_before")" != "true" ]]; then
+  echo "Existing production database container is not running." >&2
+  exit 1
+fi
+compose exec --no-TTY db sh -ec 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+rollback_backend_image="$(docker inspect --format '{{.Config.Image}}' "$(compose ps --quiet backend)")"
+rollback_frontend_image="$(docker inspect --format '{{.Config.Image}}' "$(compose ps --quiet frontend)")"
+rollback_backend_revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$rollback_backend_image" 2>/dev/null || true)"
+rollback_frontend_revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$rollback_frontend_image" 2>/dev/null || true)"
+echo "PREVIOUS_BACKEND_IMAGE=$rollback_backend_image"
+echo "PREVIOUS_FRONTEND_IMAGE=$rollback_frontend_image"
+echo "PREVIOUS_APPLICATION_SHA=$([[ "$rollback_backend_revision" == "$rollback_frontend_revision" && "$rollback_backend_revision" =~ ^[0-9a-f]{40}$ ]] && echo "$rollback_backend_revision" || echo unknown)"
+
+stage="pulling exact release images"
+docker pull "$GHCR_IMAGE_PREFIX-backend@$backend_digest"
+docker pull "$GHCR_IMAGE_PREFIX-frontend@$frontend_digest"
+for image in "$GHCR_IMAGE_PREFIX-backend@$backend_digest" "$GHCR_IMAGE_PREFIX-frontend@$frontend_digest"; do
+  revision="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$image")"
+  if [[ "$revision" != "$release_sha" ]]; then
+    echo "Image revision label does not match requested release SHA for $image." >&2
+    exit 1
+  fi
+  repo_digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$image" | grep -Fx "$image" || true)"
+  if [[ "$repo_digest" != "$image" ]]; then
+    echo "Pulled image digest does not match the requested immutable reference for $image." >&2
+    exit 1
+  fi
+done
+
+stage="validating production migration readiness"
+run_migration_status
+pending_output="$(migration_pending)"
+printf '%s\n' "$pending_output"
+
+stage="creating and verifying PostgreSQL backup"
+backup_timestamp="$(date -u +%Y%m%dT%H%M%S%NZ)"
+backup_file="$BACKUP_DIR/application-$backup_timestamp-$release_sha.dump"
+backup_metadata_file="${backup_file%.dump}.json"
+if [[ -e "$backup_file" || -e "$backup_metadata_file" ]]; then
+  echo "Backup path already exists; refusing to overwrite an existing backup." >&2
+  exit 1
+fi
+compose exec --no-TTY db sh -ec \
+  'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom --no-owner --no-acl' > "$backup_file"
+if [[ ! -s "$backup_file" ]]; then
+  echo "PostgreSQL backup archive is empty." >&2
+  exit 1
+fi
+compose exec --no-TTY db pg_restore --list < "$backup_file" > /dev/null
+backup_sha256="$(sha256sum "$backup_file" | awk '{print $1}')"
+if [[ ! "$backup_sha256" =~ ^[0-9a-f]{64}$ ]] ||
+  ! printf '%s  %s\n' "$backup_sha256" "$backup_file" | sha256sum --check --status; then
+  echo "PostgreSQL backup checksum verification failed." >&2
+  exit 1
+fi
+python3 - "$backup_file" "$backup_metadata_file" "$backup_timestamp" "$release_sha" "$backup_sha256" <<'PY'
+import hashlib
+import json
+import os
+import sys
+import tempfile
+
+backup_file, metadata_file, timestamp, release_sha, expected_sha256 = sys.argv[1:]
+digest = hashlib.sha256()
+size_bytes = 0
+with open(backup_file, "rb") as archive:
+    for chunk in iter(lambda: archive.read(1024 * 1024), b""):
+        size_bytes += len(chunk)
+        digest.update(chunk)
+if size_bytes == 0 or digest.hexdigest() != expected_sha256:
+    raise SystemExit("PostgreSQL backup changed while recording its metadata.")
+
+metadata = {
+    "timestampUtc": timestamp,
+    "commitSha": release_sha,
+    "backupPath": os.path.abspath(backup_file),
+    "sizeBytes": size_bytes,
+    "sha256": expected_sha256,
+    "format": "postgresql-custom",
+    "integrityCheck": "pg_restore --list and SHA-256 verified",
+}
+directory = os.path.dirname(metadata_file)
+fd, temporary_file = tempfile.mkstemp(prefix=".application-backup-metadata-", dir=directory)
+with os.fdopen(fd, "w", encoding="utf-8") as output:
+    json.dump(metadata, output, sort_keys=True)
+    output.write("\n")
+    output.flush()
+    os.fsync(output.fileno())
+os.replace(temporary_file, metadata_file)
+PY
+echo "BACKUP_TIMESTAMP_UTC=$backup_timestamp"
+echo "BACKUP_COMMIT_SHA=$release_sha"
+echo "BACKUP_SHA256=$backup_sha256"
+echo "VERIFIED_BACKUP=$backup_file"
+echo "BACKUP_METADATA=$backup_metadata_file"
+
+stage="pruning backups older than the configured retention"
+prune_expired_backups
+
+stage="applying Prisma migrations"
+compose run --rm --no-deps backend ./node_modules/.bin/prisma migrate deploy --schema=/app/prisma/schema.prisma
+
+stage="verifying post-migration history"
+run_migration_status
+pending_output="$(migration_pending)"
+printf '%s\n' "$pending_output"
+if [[ "${pending_output##*=}" != "0" ]]; then
+  echo "Prisma migrations remain pending after migrate deploy." >&2
+  exit 1
+fi
+
+stage="replacing backend after migration verification"
+apps_update_started=1
+compose up --detach --no-deps --no-build --force-recreate backend
+wait_healthy backend
+stage="replacing frontend after backend health verification"
+compose up --detach --no-deps --no-build --force-recreate frontend
+wait_healthy frontend
+verify_running_image backend "$GHCR_IMAGE_PREFIX-backend@$backend_digest" "$release_sha"
+verify_running_image frontend "$GHCR_IMAGE_PREFIX-frontend@$frontend_digest" "$release_sha"
+
+stage="checking application and database connectivity"
+wait_healthy db
+compose exec --no-TTY db sh -ec 'pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+curl --fail --silent --show-error --retry 20 --retry-connrefused --retry-delay 3 --max-time 10 "$FRONTEND_URL" -o /dev/null
+curl --fail --silent --show-error --retry 20 --retry-connrefused --retry-delay 3 --max-time 10 "$BACKEND_HEALTH_URL" -o /dev/null
+database_container_after="$(compose ps --quiet db)"
+if [[ "$database_container_after" != "$database_container_before" ]]; then
+  echo "Database container identity changed unexpectedly; database was not intentionally redeployed." >&2
+  exit 1
+fi
+
+previous_sha="$(cat "$STATE_DIR/current-release-sha" 2>/dev/null || true)"
+printf '%s\n' "$rollback_backend_image" > "$STATE_DIR/previous-backend-image.tmp"
+printf '%s\n' "$rollback_frontend_image" > "$STATE_DIR/previous-frontend-image.tmp"
+printf '%s\n' "$([[ "$rollback_backend_revision" == "$rollback_frontend_revision" && "$rollback_backend_revision" =~ ^[0-9a-f]{40}$ ]] && echo "$rollback_backend_revision" || echo unknown)" > "$STATE_DIR/previous-release-sha.tmp"
+printf '%s\n' "$release_sha" > "$STATE_DIR/current-release-sha.tmp"
+mv -f "$STATE_DIR/previous-backend-image.tmp" "$STATE_DIR/previous-backend-image"
+mv -f "$STATE_DIR/previous-frontend-image.tmp" "$STATE_DIR/previous-frontend-image"
+mv -f "$STATE_DIR/previous-release-sha.tmp" "$STATE_DIR/previous-release-sha"
+mv -f "$STATE_DIR/current-release-sha.tmp" "$STATE_DIR/current-release-sha"
+echo "PREVIOUS_RECORDED_RELEASE_SHA=${previous_sha:-unknown}"
+echo "CURRENT_RELEASE_SHA=$release_sha"
+echo "DATABASE_CONTAINER_UNCHANGED=$database_container_after"
+echo "DEPLOYMENT_RESULT=success"

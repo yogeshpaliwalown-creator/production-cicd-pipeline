@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+
+if [[ "$#" -ne 1 ]]; then
+  echo "Usage: verify-postgres-backup <custom-format backup file>" >&2
+  exit 64
+fi
+
+backup_path="$1"
+POSTGRES_TOOLS_IMAGE="${POSTGRES_TOOLS_IMAGE:-postgres:16-alpine}"
+if [[ -L "$backup_path" || ! -f "$backup_path" || ! -s "$backup_path" ]]; then
+  echo "Backup must be a non-empty regular file, not a symlink." >&2
+  exit 1
+fi
+backup_path="$(realpath -e -- "$backup_path")"
+if ! docker image inspect "$POSTGRES_TOOLS_IMAGE" >/dev/null 2>&1; then
+  echo "The configured PostgreSQL client image must be available locally." >&2
+  exit 1
+fi
+
+container="restore-drill-$$-${RANDOM}"
+restore_password="$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
+if docker container inspect "$container" >/dev/null 2>&1; then
+  echo "Restore drill container name collision; refusing to replace it." >&2
+  exit 1
+fi
+
+cleanup() {
+  local result=$?
+  if docker container inspect "$container" >/dev/null 2>&1; then
+    docker rm --force "$container" >/dev/null
+  fi
+  exit "$result"
+}
+trap cleanup EXIT
+
+docker run --detach --rm \
+  --name "$container" \
+  --network none \
+  --env POSTGRES_DB=restore_drill \
+  --env POSTGRES_USER=postgres \
+  --env "POSTGRES_PASSWORD=$restore_password" \
+  "$POSTGRES_TOOLS_IMAGE" >/dev/null
+unset restore_password
+
+ready=0
+for _ in $(seq 1 60); do
+  if docker exec "$container" pg_isready -U postgres -d restore_drill >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep 2
+done
+if (( ready == 0 )); then
+  echo "Isolated PostgreSQL restore-drill container did not become ready." >&2
+  exit 1
+fi
+
+docker cp "$backup_path" "$container:/tmp/restore-drill.dump"
+docker exec "$container" pg_restore --list /tmp/restore-drill.dump >/dev/null
+docker exec "$container" pg_restore \
+  --exit-on-error \
+  --no-owner \
+  --no-acl \
+  --dbname=restore_drill \
+  /tmp/restore-drill.dump
+database_name="$(docker exec "$container" psql -X -A -t -v ON_ERROR_STOP=1 -U postgres -d restore_drill -c 'SELECT current_database()')"
+if [[ "$database_name" != "restore_drill" ]]; then
+  echo "Isolated restore verification returned an unexpected database identity." >&2
+  exit 1
+fi
+
+echo "RESTORE_DRILL_RESULT=success"
+echo "Production was not contacted or modified."

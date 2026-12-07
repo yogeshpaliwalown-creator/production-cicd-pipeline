@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+command="${SSH_ORIGINAL_COMMAND:-}"
+if [[ ! "$command" =~ ^deploy[[:space:]]([0-9a-f]{40})[[:space:]](sha256:[0-9a-f]{64})[[:space:]](sha256:[0-9a-f]{64})[[:space:]]([1-9][0-9]{0,17})$ ]]; then
+  echo "Rejected SSH command; only a CI-generated SHA and two immutable image digests are accepted." >&2
+  exit 64
+fi
+
+exec sudo -n /usr/local/sbin/application-deploy "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"

@@ -1,0 +1,13 @@
+# Install as a root-owned 0600 file at /etc/application-deploy.conf.
+# This file contains non-secret deployment settings only.
+GHCR_IMAGE_PREFIX=ghcr.io/owner/repository
+DEPLOY_DIR=/opt/application
+STATE_DIR=/var/lib/application-deploy
+COMPOSE_PROJECT=application
+BACKUP_DIR=/var/backups/application/postgres
+BACKUP_RETENTION_DAYS=30
+FRONTEND_URL=http://127.0.0.1:8080/
+BACKEND_HEALTH_URL=http://127.0.0.1:8080/api/health
+FRONTEND_BIND_ADDRESS=127.0.0.1
+FRONTEND_PORT=8080
+FRONTEND_TARGET_PORT=8080

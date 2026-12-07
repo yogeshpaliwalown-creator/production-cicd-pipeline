@@ -1,0 +1,22 @@
+{
+  "name": "production-cicd-pipeline",
+  "version": "1.0.0",
+  "description": "Reusable production Docker CI/CD pipeline template and deployment adapter",
+  "private": true,
+  "author": "Yogesh Paliwal",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yogeshpaliwalown-creator/production-cicd-pipeline.git"
+  },
+  "type": "module",
+  "engines": {
+    "node": "^22.16.0 || ^24.0.0 || ^26.0.0"
+  },
+  "scripts": {
+    "test": "node backend/test/run.js"
+  },
+  "devDependencies": {
+    "yaml": "^2.8.3"
+  }
+}

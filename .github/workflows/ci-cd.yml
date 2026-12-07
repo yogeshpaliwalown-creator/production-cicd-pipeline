@@ -1,0 +1,359 @@
+name: CI and production release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-cd-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline-tests:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ["22.16.0", "24", "26"]
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ matrix.node-version }}
+      - run: npm ci
+      - run: npm test
+      - name: Validate deployment scripts
+        run: |
+          bash -n deploy/production/deploy
+          bash -n deploy/production/deploy-ssh
+          bash -n deploy/production/verify-postgres-backup
+      - name: Validate example Compose configuration
+        run: |
+          cp backend/.env.example backend/.env
+          trap 'rm -f -- backend/.env' EXIT
+          POSTGRES_DB=app POSTGRES_USER=app POSTGRES_PASSWORD=ci-only-placeholder \
+          GHCR_IMAGE_PREFIX=ghcr.io/owner/repository \
+          RELEASE_BACKEND_DIGEST=sha256:0000000000000000000000000000000000000000000000000000000000000000 \
+          RELEASE_FRONTEND_DIGEST=sha256:1111111111111111111111111111111111111111111111111111111111111111 \
+          docker compose --project-directory "$PWD" \
+            -f examples/docker-compose.prod.yml config --quiet
+
+  deployment-safety:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: Require executable deployment scripts
+        run: |
+          set -Eeuo pipefail
+          for script in \
+            deploy/production/deploy \
+            deploy/production/deploy-ssh \
+            deploy/production/verify-postgres-backup; do
+            test -x "$script" || { echo "Deployment script is not executable: $script" >&2; exit 1; }
+          done
+      - name: Restore a disposable PostgreSQL backup
+        env:
+          POSTGRES_TOOLS_IMAGE: postgres:16-alpine
+        run: |
+          set -Eeuo pipefail
+          container="postgres-backup-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          temp_dir="$(mktemp -d "$RUNNER_TEMP/postgres-backup-ci.XXXXXX")"
+          backup_file="$temp_dir/ci-backup.dump"
+          cleanup() {
+            docker rm --force "$container" >/dev/null 2>&1 || true
+            rm -rf -- "$temp_dir"
+          }
+          trap cleanup EXIT
+
+          docker pull "$POSTGRES_TOOLS_IMAGE"
+          docker run --detach --name "$container" --network none \
+            --env POSTGRES_DB=ci_source \
+            --env POSTGRES_USER=postgres \
+            --env POSTGRES_PASSWORD=ci-only-placeholder \
+            "$POSTGRES_TOOLS_IMAGE" >/dev/null
+          ready=0
+          for _ in $(seq 1 60); do
+            if docker exec "$container" pg_isready -U postgres -d ci_source >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          if (( ready == 0 )); then
+            echo "Disposable PostgreSQL source database did not become ready." >&2
+            exit 1
+          fi
+
+          docker exec "$container" psql -X -v ON_ERROR_STOP=1 -U postgres -d ci_source \
+            -c "CREATE TABLE restore_check (value text NOT NULL); INSERT INTO restore_check VALUES ('ci-only-data');"
+          docker exec "$container" pg_dump --format=custom --no-owner --no-acl \
+            -U postgres -d ci_source > "$backup_file"
+          test -s "$backup_file"
+          POSTGRES_TOOLS_IMAGE="$POSTGRES_TOOLS_IMAGE" \
+            deploy/production/verify-postgres-backup "$backup_file"
+          docker exec "$container" createdb -U postgres ci_restore
+          docker cp "$backup_file" "$container:/tmp/ci-backup.dump"
+          docker exec "$container" pg_restore --exit-on-error --no-owner --no-acl \
+            --dbname=ci_restore /tmp/ci-backup.dump
+          restored_value="$(docker exec "$container" psql -X -A -t -v ON_ERROR_STOP=1 \
+            -U postgres -d ci_restore -c 'SELECT value FROM restore_check')"
+          [[ "$restored_value" == "ci-only-data" ]]
+
+  build-backend:
+    if: github.event_name != 'push' && vars.APPLICATION_RELEASE_ENABLED == 'true'
+    needs: [pipeline-tests, deployment-safety]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: false
+          tags: application-backend:ci
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+
+  build-frontend:
+    if: github.event_name != 'push' && vars.APPLICATION_RELEASE_ENABLED == 'true'
+    needs: [pipeline-tests, deployment-safety]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: false
+          tags: application-frontend:ci
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+
+  check-image-tags:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.APPLICATION_RELEASE_ENABLED == 'true'
+    needs: [pipeline-tests, deployment-safety]
+    concurrency:
+      group: image-tag-check-${{ github.sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: Authenticate to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Refuse to overwrite immutable release tags
+        env:
+          IMAGE_PREFIX: ghcr.io/${{ github.repository }}
+          IMAGE_SHA: ${{ github.sha }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image_prefix="${IMAGE_PREFIX,,}"
+          node backend/scripts/ghcrTagPolicy.js absent "$image_prefix-backend:$IMAGE_SHA"
+          node backend/scripts/ghcrTagPolicy.js absent "$image_prefix-frontend:$IMAGE_SHA"
+
+  publish-backend:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.APPLICATION_RELEASE_ENABLED == 'true'
+    needs: [pipeline-tests, deployment-safety, check-image-tags]
+    concurrency:
+      group: image-publish-backend-${{ github.sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Authenticate to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Normalize image prefix
+        id: image-prefix
+        run: echo "prefix=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Recheck backend SHA tag before publishing
+        env:
+          IMAGE_PREFIX: ghcr.io/${{ github.repository }}
+          IMAGE_SHA: ${{ github.sha }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image_prefix="${IMAGE_PREFIX,,}"
+          node backend/scripts/ghcrTagPolicy.js absent "$image_prefix-backend:$IMAGE_SHA"
+      - name: Publish backend image
+        id: publish
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: ${{ steps.image-prefix.outputs.prefix }}-backend:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+      - name: Verify published backend digest
+        env:
+          IMAGE_PREFIX: ${{ steps.image-prefix.outputs.prefix }}
+          IMAGE_SHA: ${{ github.sha }}
+          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          node backend/scripts/ghcrTagPolicy.js digest "$IMAGE_PREFIX-backend:$IMAGE_SHA" "$IMAGE_DIGEST"
+
+  publish-frontend:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.APPLICATION_RELEASE_ENABLED == 'true'
+    needs: [pipeline-tests, deployment-safety, check-image-tags]
+    concurrency:
+      group: image-publish-frontend-${{ github.sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.publish.outputs.digest }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Authenticate to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Normalize image prefix
+        id: image-prefix
+        run: echo "prefix=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - name: Recheck frontend SHA tag before publishing
+        env:
+          IMAGE_PREFIX: ghcr.io/${{ github.repository }}
+          IMAGE_SHA: ${{ github.sha }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image_prefix="${IMAGE_PREFIX,,}"
+          node backend/scripts/ghcrTagPolicy.js absent "$image_prefix-frontend:$IMAGE_SHA"
+      - name: Publish frontend image
+        id: publish
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: true
+          tags: ${{ steps.image-prefix.outputs.prefix }}-frontend:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend
+      - name: Verify published frontend digest
+        env:
+          IMAGE_PREFIX: ${{ steps.image-prefix.outputs.prefix }}
+          IMAGE_SHA: ${{ github.sha }}
+          IMAGE_DIGEST: ${{ steps.publish.outputs.digest }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          node backend/scripts/ghcrTagPolicy.js digest "$IMAGE_PREFIX-frontend:$IMAGE_SHA" "$IMAGE_DIGEST"
+
+  deploy-production:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.APPLICATION_RELEASE_ENABLED == 'true'
+    needs: [pipeline-tests, deployment-safety, check-image-tags, publish-backend, publish-frontend]
+    runs-on: ubuntu-latest
+    environment: production
+    permissions: {}
+    timeout-minutes: 45
+    concurrency:
+      group: application-production
+      cancel-in-progress: false
+    steps:
+      - name: Validate configuration and prepare pinned SSH host
+        shell: bash
+        env:
+          SSH_HOST: ${{ secrets.PRODUCTION_SSH_HOST }}
+          SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT }}
+          SSH_USER: ${{ secrets.PRODUCTION_SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.PRODUCTION_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.PRODUCTION_SSH_KNOWN_HOSTS }}
+          RELEASE_SHA: ${{ github.sha }}
+          BACKEND_DIGEST: ${{ needs.publish-backend.outputs.digest }}
+          FRONTEND_DIGEST: ${{ needs.publish-frontend.outputs.digest }}
+          RELEASE_RUN_NUMBER: ${{ github.run_number }}
+          PRODUCTION_ENVIRONMENT_READY: ${{ vars.PRODUCTION_ENVIRONMENT_READY }}
+        run: |
+          set -Eeuo pipefail
+          [[ "$PRODUCTION_ENVIRONMENT_READY" == "true" ]] || { echo "Configure the protected production environment and set PRODUCTION_ENVIRONMENT_READY=true." >&2; exit 1; }
+          for name in SSH_HOST SSH_PORT SSH_USER SSH_PRIVATE_KEY SSH_KNOWN_HOSTS BACKEND_DIGEST FRONTEND_DIGEST; do
+            [[ -n "${!name}" ]] || { echo "Required deployment setting is missing: $name" >&2; exit 1; }
+          done
+          [[ "$SSH_HOST" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ || "$SSH_HOST" =~ ^[0-9A-Fa-f:.]+$ ]]
+          [[ "$SSH_PORT" =~ ^[1-9][0-9]{0,4}$ ]] && (( SSH_PORT <= 65535 ))
+          [[ "$SSH_USER" =~ ^[A-Za-z_][A-Za-z0-9_.-]*[$]?$ ]]
+          [[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$BACKEND_DIGEST" =~ ^sha256:[0-9a-f]{64}$ && "$FRONTEND_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          [[ "$RELEASE_RUN_NUMBER" =~ ^[1-9][0-9]{0,17}$ ]]
+          umask 077
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$RUNNER_TEMP/deploy_key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
+          chmod 600 "$RUNNER_TEMP/deploy_key" "$RUNNER_TEMP/known_hosts"
+          ssh-keygen -y -P '' -f "$RUNNER_TEMP/deploy_key" >/dev/null 2>&1 || { echo "SSH key is not a valid unencrypted private key." >&2; exit 1; }
+          host_query="$SSH_HOST"
+          [[ "$SSH_PORT" == 22 ]] || host_query="[$SSH_HOST]:$SSH_PORT"
+          ssh-keygen -F "$host_query" -f "$RUNNER_TEMP/known_hosts" >/dev/null || { echo "Pinned known-hosts file does not match the configured host." >&2; exit 1; }
+      - name: Request deployment of verified immutable images
+        shell: bash
+        env:
+          SSH_HOST: ${{ secrets.PRODUCTION_SSH_HOST }}
+          SSH_PORT: ${{ secrets.PRODUCTION_SSH_PORT }}
+          SSH_USER: ${{ secrets.PRODUCTION_SSH_USER }}
+          RELEASE_SHA: ${{ github.sha }}
+          BACKEND_DIGEST: ${{ needs.publish-backend.outputs.digest }}
+          FRONTEND_DIGEST: ${{ needs.publish-frontend.outputs.digest }}
+          RELEASE_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -Eeuo pipefail
+          ssh -i "$RUNNER_TEMP/deploy_key" -p "$SSH_PORT" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o CheckHostIP=no -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" \
+            -o ServerAliveInterval=30 -o ServerAliveCountMax=6 \
+            "$SSH_USER@$SSH_HOST" \
+            "deploy $RELEASE_SHA $BACKEND_DIGEST $FRONTEND_DIGEST $RELEASE_RUN_NUMBER"
+      - if: always()
+        run: rm -f -- "$RUNNER_TEMP/deploy_key" "$RUNNER_TEMP/known_hosts"
+
+  production-release-gate:
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.APPLICATION_RELEASE_ENABLED == 'true'
+    needs: [pipeline-tests, deployment-safety, check-image-tags, publish-backend, publish-frontend, deploy-production]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every release stage to succeed
+        env:
+          TESTS: ${{ needs.pipeline-tests.result }}
+          DEPLOYMENT_SAFETY: ${{ needs.deployment-safety.result }}
+          TAG_CHECK: ${{ needs.check-image-tags.result }}
+          BACKEND: ${{ needs.publish-backend.result }}
+          FRONTEND: ${{ needs.publish-frontend.result }}
+          DEPLOY: ${{ needs.deploy-production.result }}
+        run: |
+          for result in "$TESTS" "$DEPLOYMENT_SAFETY" "$TAG_CHECK" "$BACKEND" "$FRONTEND" "$DEPLOY"; do
+            [[ "$result" == "success" ]] || { echo "A required release stage completed with status '$result'." >&2; exit 1; }
+          done

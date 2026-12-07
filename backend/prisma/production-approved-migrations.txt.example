@@ -1,0 +1,4 @@
+# Copy to production-approved-migrations.txt in the backend image.
+# Add only reviewed migrations, one per line:
+# <14-digit_timestamp_migration_name> <sha256_of_normalized_migration_sql>
+# An empty manifest blocks every pending migration until reviewed entries are added.

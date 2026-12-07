@@ -1,0 +1,12 @@
+* text=auto eol=lf
+
+*.sh text eol=lf
+deploy/production/deploy text eol=lf
+deploy/production/deploy-ssh text eol=lf
+deploy/production/verify-postgres-backup text eol=lf
+
+*.yml text eol=lf
+*.yaml text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.md text eol=lf
